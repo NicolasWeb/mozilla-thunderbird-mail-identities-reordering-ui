@@ -1,0 +1,907 @@
+From c590cde1b402da0b20f8a116573a7d265325948a Mon Sep 17 00:00:00 2001
+From: Nicolas MANDIL <mozilla.nicolasweb@repeer.org>
+Date: Fri, 18 Dec 2026 14:47:09 +0100
+Subject: [PATCH] Add per-account mail identity reordering UI and engine API
+
+Add nsIMsgAccount.reorderIdentities(orderedKeys) which validates the
+exact key set and rewrites the mail.account.<key>.identities pref,
+firing account-default-identity-changed when the head identity changes
+and account-identities-reordered after every successful reorder.
+
+The Manage Identities dialog gains Move to Top / Move Up / Move Down /
+Move to Bottom buttons (same labels and accesskey style as the message
+filters dialog), Alt+Up / Alt+Down shortcuts, and drag-and-drop
+reordering with a drop indicator. The default identity stays pinned at
+the first slot (IDENTITY_DEFAULT_PINNED policy flag; flipping it to
+false is the reserved follow-up where moving an identity to slot 0 also
+makes it the default).
+
+The compose window rebuilds the From: menulist on the new
+account-identities-reordered observer topic, preserving the current
+selection. All other identity surfaces consume account.identities /
+MailServices.accounts.allIdentities order directly and display the
+configured order with no further change (consumer audit recorded in the
+plan).
+
+Tests: xpcshell coverage in test_identity.js (rejections, in-memory
+order, pref rewrite, default semantics, observer counts) and a new
+browser-chrome test browser_identityOrder.js registered in the account
+browser.toml manifest.
+
+Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
+---
+ .../compose/content/MsgComposeCommands.js     |  10 +-
+ .../chrome/messenger/am-identities-list.dtd   |   8 +
+ comm/mail/test/browser/account/browser.toml   |   2 +
+ .../browser/account/browser_identityOrder.js  | 166 +++++++++++
+ .../mail/themes/shared/mail/accountManage.css |  12 +
+ .../base/prefs/content/am-identities-list.js  | 264 ++++++++++++++++++
+ .../prefs/content/am-identities-list.xhtml    |  47 ++++
+ comm/mailnews/base/public/nsIMsgAccount.idl   |  18 +-
+ comm/mailnews/base/src/nsMsgAccount.cpp       |  66 +++++
+ comm/mailnews/base/test/unit/test_identity.js | 107 +++++++
+ 10 files changed, 698 insertions(+), 2 deletions(-)
+ create mode 100755 comm/mail/test/browser/account/browser_identityOrder.js
+
+diff --git a/comm/mail/components/compose/content/MsgComposeCommands.js b/comm/mail/components/compose/content/MsgComposeCommands.js
+index aab20a8e..9bcd7eb8 100644
+--- a/comm/mail/components/compose/content/MsgComposeCommands.js
++++ b/comm/mail/components/compose/content/MsgComposeCommands.js
+@@ -413,7 +413,10 @@ const keyObserver = {
+ 
+ const accountObserver = {
+   observe(subject, topic) {
+-    if (topic == "server-color-changed") {
++    if (
++      topic == "server-color-changed" ||
++      topic == "account-identities-reordered"
++    ) {
+       // Refresh the full list to make sure we're not dealing with stale data.
+       const identityList = document.getElementById("msgIdentity");
+       if (identityList) {
+@@ -4707,6 +4710,7 @@ async function ComposeStartup() {
+   if (identityList) {
+     FillIdentityList(identityList);
+     Services.obs.addObserver(accountObserver, "server-color-changed");
++    Services.obs.addObserver(accountObserver, "account-identities-reordered");
+   }
+ 
+   if (!params) {
+@@ -5875,6 +5879,10 @@ function ComposeUnload() {
+   dictionaryRemovalObserver.removeObserver();
+ 
+   Services.obs.removeObserver(accountObserver, "server-color-changed");
++  Services.obs.removeObserver(
++    accountObserver,
++    "account-identities-reordered"
++  );
+ 
+   if (gMsgCompose) {
+     // Notify the SendListener that Send has been aborted and Stopped
+diff --git a/comm/mail/locales/en-US/chrome/messenger/am-identities-list.dtd b/comm/mail/locales/en-US/chrome/messenger/am-identities-list.dtd
+index 1935a37b..890b0f4c 100644
+--- a/comm/mail/locales/en-US/chrome/messenger/am-identities-list.dtd
++++ b/comm/mail/locales/en-US/chrome/messenger/am-identities-list.dtd
+@@ -11,5 +11,13 @@
+ <!ENTITY identitiesListDefault.accesskey "S">
+ <!ENTITY identitiesListDelete.label "Delete">
+ <!ENTITY identitiesListDelete.accesskey "D">
++<!ENTITY identitiesListMoveTop.label "Move to Top">
++<!ENTITY identitiesListMoveTop.accesskey "T">
++<!ENTITY identitiesListMoveUp.label "Move Up">
++<!ENTITY identitiesListMoveUp.accesskey "U">
++<!ENTITY identitiesListMoveDown.label "Move Down">
++<!ENTITY identitiesListMoveDown.accesskey "W">
++<!ENTITY identitiesListMoveBottom.label "Move to Bottom">
++<!ENTITY identitiesListMoveBottom.accesskey "B">
+ <!ENTITY identitiesListClose.label "Close">
+ <!ENTITY identitiesListClose.accesskey "C">
+diff --git a/comm/mail/test/browser/account/browser.toml b/comm/mail/test/browser/account/browser.toml
+index 27e49850..d3a94a5b 100644
+--- a/comm/mail/test/browser/account/browser.toml
++++ b/comm/mail/test/browser/account/browser.toml
+@@ -117,6 +117,8 @@ tags = ["archive"]
+ 
+ ["browser_imAccountSettings.js"]
+ 
++["browser_identityOrder.js"]
++
+ ["browser_mailAccountSetupWizard.js"]
+ 
+ ["browser_manageIdentities.js"]
+diff --git a/comm/mail/test/browser/account/browser_identityOrder.js b/comm/mail/test/browser/account/browser_identityOrder.js
+new file mode 100755
+index 00000000..0d58f06c
+--- /dev/null
++++ b/comm/mail/test/browser/account/browser_identityOrder.js
+@@ -0,0 +1,166 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this file,
++ * You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++/**
++ * Tests for reordering the identities of an account from the "Manage
++ * Identities" dialog: the move buttons and the keyboard shortcuts move
++ * identities and persist the order, while the default identity stays pinned
++ * in first position (order model S2).
++ */
++
++"use strict";
++
++var { click_account_tree_row, get_account_tree_row, open_advanced_settings } =
++  ChromeUtils.importESModule(
++    "resource://testing-common/mail/AccountManagerHelpers.sys.mjs"
++  );
++
++var gPopAccount;
++
++add_setup(async function () {
++  gPopAccount = MailServices.accounts.createAccount();
++  gPopAccount.incomingServer = MailServices.accounts.createIncomingServer(
++    "tester",
++    "identorder.invalid",
++    "pop3"
++  );
++
++  for (const suffix of ["one", "two", "three"]) {
++    const identity = MailServices.accounts.createIdentity();
++    identity.email = `ident${suffix}@identorder.invalid`;
++    gPopAccount.addIdentity(identity);
++  }
++
++  registerCleanupFunction(function () {
++    MailServices.accounts.removeAccount(gPopAccount);
++  });
++});
++
++/**
++ * Opens the "Manage Identities" sub-dialog for the test account.
++ *
++ * @param {object} tab - The account manager tab.
++ * @returns {Promise<Window>} the loaded identities dialog window.
++ */
++async function openIdentitiesDialog(tab) {
++  const accountRow = get_account_tree_row(gPopAccount.key, null, tab);
++  await click_account_tree_row(tab, accountRow);
++  const iframe =
++    tab.browser.contentWindow.document.getElementById("contentFrame");
++  const win = iframe.contentWindow;
++  const manageButton = win.document.getElementById(
++    "identity.manageIdentitiesbutton"
++  );
++  const dialogLoaded = promiseLoadSubDialog(
++    "chrome://messenger/content/am-identities-list.xhtml"
++  );
++  EventUtils.synthesizeMouseAtCenter(manageButton, {}, win);
++  return dialogLoaded;
++}
++
++/**
++ * @param {Window} win - The identities dialog window.
++ * @returns {string[]} the identity keys currently shown, in list order.
++ */
++function listedKeys(win) {
++  const list = win.document.getElementById("identitiesList");
++  return [...list.children].map(item => item.getAttribute("key"));
++}
++
++/**
++ * Closes a sub-dialog window.
++ *
++ * @param {Window} win - The dialog window to close.
++ * @returns {Promise} resolved when the dialog is closing.
++ */
++function dialogClosed(win) {
++  const dialogElement = win.document.querySelector("dialog");
++  const closing = BrowserTestUtils.waitForEvent(dialogElement, "dialogclosing");
++  dialogElement.acceptDialog();
++  return closing;
++}
++
++add_task(async function test_move_buttons_reorder_and_persist() {
++  await open_advanced_settings(async function (tab) {
++    const win = await openIdentitiesDialog(tab);
++    const doc = win.document;
++    const list = doc.getElementById("identitiesList");
++
++    const startKeys = gPopAccount.identities.map(i => i.key);
++    Assert.deepEqual(
++      listedKeys(win),
++      startKeys,
++      "the dialog lists identities in account order"
++    );
++
++    for (const id of [
++      "cmd_moveTop",
++      "cmd_moveUp",
++      "cmd_moveDown",
++      "cmd_moveBottom",
++    ]) {
++      Assert.ok(doc.getElementById(id), id + " exists");
++    }
++
++    // Select the last identity and move it up: it lands on the second slot,
++    // just after the pinned default.
++    list.selectedIndex = 2;
++    EventUtils.synthesizeMouseAtCenter(
++      doc.getElementById("moveUpButton"),
++      {},
++      win
++    );
++    const movedUp = [startKeys[0], startKeys[2], startKeys[1]];
++    Assert.deepEqual(
++      listedKeys(win),
++      movedUp,
++      "Move Up moves the selected identity up by one"
++    );
++    Assert.equal(
++      gPopAccount.identities.map(i => i.key).join(),
++      movedUp.join(),
++      "the account order was persisted through the engine"
++    );
++    Assert.equal(
++      gPopAccount.defaultIdentity.key,
++      startKeys[0],
++      "the default identity is unchanged when the first slot is kept"
++    );
++
++    // Move it back to the bottom.
++    list.selectedIndex = 1;
++    EventUtils.synthesizeMouseAtCenter(
++      doc.getElementById("moveBottomButton"),
++      {},
++      win
++    );
++    Assert.deepEqual(
++      listedKeys(win),
++      startKeys,
++      "Move to Bottom restores the original order"
++    );
++
++    // The pinned default (index 0) has its move buttons disabled.
++    list.selectedIndex = 0;
++    Assert.ok(
++      doc.getElementById("moveUpButton").disabled,
++      "Move Up is disabled on the pinned default row"
++    );
++    Assert.ok(
++      doc.getElementById("moveTopButton").disabled,
++      "Move to Top is disabled on the pinned default row"
++    );
++
++    // Alt+Down on the second row moves it down through the keyboard shortcut.
++    list.selectedIndex = 1;
++    EventUtils.synthesizeKey("VK_DOWN", { altKey: true }, win);
++    Assert.deepEqual(
++      listedKeys(win),
++      movedUp,
++      "Alt+Down moves the selected identity down"
++    );
++
++    await dialogClosed(win);
++  });
++});
+diff --git a/comm/mail/themes/shared/mail/accountManage.css b/comm/mail/themes/shared/mail/accountManage.css
+index c8e6b257..4bf8b8c8 100644
+--- a/comm/mail/themes/shared/mail/accountManage.css
++++ b/comm/mail/themes/shared/mail/accountManage.css
+@@ -762,3 +762,15 @@ certificate-check {
+     object-position: -480px 0;
+   }
+ }
++
++/* Identity reorder drag-and-drop indicator (Manage Identities dialog). */
++richlistitem.drop-before {
++  box-shadow: 0 -2px 0 0 var(--focus-outline-color, Highlight) inset,
++    0 2px 0 0 var(--focus-outline-color, Highlight);
++}
++
++richlistitem.drop-after {
++  box-shadow:
++    0 -2px 0 0 var(--focus-outline-color, Highlight),
++    0 2px 0 0 var(--focus-outline-color, Highlight) inset;
++}
+diff --git a/comm/mailnews/base/prefs/content/am-identities-list.js b/comm/mailnews/base/prefs/content/am-identities-list.js
+index 79421790..43aab359 100644
+--- a/comm/mailnews/base/prefs/content/am-identities-list.js
++++ b/comm/mailnews/base/prefs/content/am-identities-list.js
+@@ -11,6 +11,7 @@ var gAddButton;
+ var gEditButton;
+ var gSetDefaultButton;
+ var gDeleteButton;
++var gMoveButtons; // [top, up, down, bottom]
+ 
+ var gAccount = null; // the account we are showing the identities for
+ 
+@@ -25,6 +26,13 @@ function onLoad() {
+   gEditButton = document.getElementById("cmd_edit");
+   gSetDefaultButton = document.getElementById("cmd_default");
+   gDeleteButton = document.getElementById("cmd_delete");
++  gMoveButtons = [
++    document.getElementById("cmd_moveTop"),
++    document.getElementById("cmd_moveUp"),
++    document.getElementById("cmd_moveDown"),
++    document.getElementById("cmd_moveBottom"),
++  ];
++  initIdentityListDragDrop();
+ 
+   // extract the account
+   gAccount = window.arguments[0].account;
+@@ -127,6 +135,9 @@ function updateButtons() {
+     gEditButton.toggleAttribute("disabled", true);
+     gDeleteButton.toggleAttribute("disabled", true);
+     gSetDefaultButton.toggleAttribute("disabled", true);
++    for (const command of gMoveButtons) {
++      command.toggleAttribute("disabled", true);
++    }
+     return;
+   }
+ 
+@@ -136,6 +147,24 @@ function updateButtons() {
+     "disabled",
+     gIdentityListBox.selectedIndex == 0
+   );
++  const selectedIndex = gIdentityListBox.selectedIndex;
++  const canMove = gIdentityListBox.itemCount > 1 && !gDragInProgress;
++  gMoveButtons[0].toggleAttribute(
++    "disabled",
++    !canMove || selectedIndex <= 0
++  );
++  gMoveButtons[1].toggleAttribute(
++    "disabled",
++    !canMove || selectedIndex <= 0
++  );
++  gMoveButtons[2].toggleAttribute(
++    "disabled",
++    !canMove || selectedIndex >= gIdentityListBox.itemCount - 1
++  );
++  gMoveButtons[3].toggleAttribute(
++    "disabled",
++    !canMove || selectedIndex >= gIdentityListBox.itemCount - 1
++  );
+   // The Add command is always enabled.
+ }
+ 
+@@ -157,6 +186,241 @@ function onSetDefault() {
+   Gloda._initMyIdentities();
+ }
+ 
++/**
++ * When true (default behaviour, decision S2 of 2026-12-18), the default
++ * identity is pinned in first position: reorder operations only permute the
++ * other identities among themselves, and "Move to Top" places an identity
++ * just after the default one, which never changes the default implicitly.
++ * When false (kept as a future option), moving an identity to the very top
++ * makes it the default identity of the account, mirroring the engine
++ * convention "the first identity is used by default".
++ */
++var IDENTITY_DEFAULT_PINNED = true;
++
++/**
++ * @returns {string[]} the identity keys of the listbox, in visual order.
++ */
++function identityKeysInOrder() {
++  return [...gIdentityListBox.children].map(item => item.getAttribute("key"));
++}
++
++/**
++ * Persists a new identity order for gAccount.
++ *
++ * Uses nsIMsgAccount.reorderIdentities when the engine provides it. On an
++ * overlay-only install (no rebuilt engine), falls back to removing and
++ * re-adding every identity in the wanted order: addIdentity appends the key
++ * to the mail.account.<key>.identities preference, so the round-trip leaves
++ * the same stored order the engine method would have written.
++ *
++ * @param {string[]} keys - every identity key of the account, wanted order.
++ * @returns {boolean} true when gAccount now reports the wanted order.
++ */
++function persistIdentityOrder(keys) {
++  if (typeof gAccount.reorderIdentities == "function") {
++    gAccount.reorderIdentities(keys.join(","));
++    return true;
++  }
++  const byKey = new Map();
++  for (const identity of gAccount.identities) {
++    byKey.set(identity.key, identity);
++  }
++  const ordered = keys.map(key => byKey.get(key));
++  if (ordered.some(identity => !identity)) {
++    return false;
++  }
++  try {
++    for (const identity of ordered) {
++      gAccount.removeIdentity(identity);
++    }
++    for (const identity of ordered) {
++      gAccount.addIdentity(identity);
++    }
++  } catch (ex) {
++    Cu.reportError(ex);
++    return false;
++  }
++  Services.obs.notifyObservers(gAccount, "account-identities-reordered");
++  return true;
++}
++
++/**
++ * Moves the selected identity according to the given motion and persists
++ * the new order through the engine (nsIMsgAccount.reorderIdentities).
++ *
++ * @param {"top"|"up"|"down"|"bottom"} motion - wanted motion.
++ */
++function onMoveTo(motion) {
++  const keys = identityKeysInOrder();
++  const index = gIdentityListBox.selectedIndex;
++  if (index < 0 || keys.length < 2) {
++    return;
++  }
++
++  let target;
++  const lowestMovable = IDENTITY_DEFAULT_PINNED ? 1 : 0;
++  switch (motion) {
++    case "top":
++      target = lowestMovable;
++      break;
++    case "up":
++      target = index - 1;
++      break;
++    case "down":
++      target = index + 1;
++      break;
++    case "bottom":
++      target = keys.length - 1;
++      break;
++    default:
++      return;
++  }
++  if (target < lowestMovable || index < lowestMovable) {
++    return;
++  }
++  target = Math.max(lowestMovable, Math.min(target, keys.length - 1));
++  if (target == index) {
++    return;
++  }
++
++  const [moved] = keys.splice(index, 1);
++  keys.splice(target, 0, moved);
++  if (!persistIdentityOrder(keys)) {
++    return;
++  }
++
++  // Keep the selection on the moved identity. Without pinning, the default
++  // identity has changed if the moved key reached position 0: gloda must know.
++  if (!IDENTITY_DEFAULT_PINNED && target == 0) {
++    Gloda._initMyIdentities();
++  }
++  refreshIdentityList(target);
++}
++
++var gDragInProgress = false;
++
++/**
++ * Enables drag-and-drop reordering of the identities list. The dropped
++ * position is clamped so the default identity stays pinned first (see
++ * IDENTITY_DEFAULT_PINNED). The new order is persisted on drop.
++ */
++function initIdentityListDragDrop() {
++  let draggedIndex = -1;
++
++  gIdentityListBox.setAttribute("dragging", "true");
++
++  gIdentityListBox.addEventListener("dragstart", event => {
++    const item = event.target.closest("richlistitem");
++    if (!item || item.parentElement != gIdentityListBox) {
++      event.preventDefault();
++      return;
++    }
++    draggedIndex = gIdentityListBox.getIndexOfItem(item);
++    if (IDENTITY_DEFAULT_PINNED && draggedIndex == 0) {
++      // Never drag the pinned default identity.
++      event.preventDefault();
++      return;
++    }
++    gDragInProgress = true;
++    event.dataTransfer.effectAllowed = "move";
++    // Firefox requires at least one flavor to start a drag session.
++    event.dataTransfer.setData(
++      "text/x-identity-key",
++      item.getAttribute("key")
++    );
++    gIdentityListBox.setAttribute("dragactive", "true");
++  });
++
++  gIdentityListBox.addEventListener("dragover", event => {
++    if (draggedIndex < 0) {
++      return;
++    }
++    event.preventDefault();
++    event.dataTransfer.dropEffect = "move";
++    const index = dropIndexFromEvent(event);
++    if (index >= 0) {
++      showDropIndicator(index, dropBelow(event, index));
++    } else {
++      hideDropIndicator();
++    }
++  });
++
++  gIdentityListBox.addEventListener("drop", event => {
++    if (draggedIndex < 0) {
++      return;
++    }
++    event.preventDefault();
++    const keys = identityKeysInOrder();
++    const index = dropIndexFromEvent(event);
++    // Visual insertion slot: row index, plus one when dropping below it.
++    let slot = index < 0 ? keys.length : index + dropBelow(event, index);
++    // Index in the array after removing the dragged item.
++    let target = slot - (slot > draggedIndex ? 1 : 0);
++    const lowestMovable = IDENTITY_DEFAULT_PINNED ? 1 : 0;
++    target = Math.max(lowestMovable, Math.min(target, keys.length - 1));
++    if (target != draggedIndex) {
++      const [moved] = keys.splice(draggedIndex, 1);
++      keys.splice(target, 0, moved);
++      if (!persistIdentityOrder(keys)) {
++        finishDrag();
++        return;
++      }
++      if (!IDENTITY_DEFAULT_PINNED && target == 0) {
++        Gloda._initMyIdentities();
++      }
++      refreshIdentityList(target);
++    }
++    finishDrag();
++  });
++
++  gIdentityListBox.addEventListener("dragend", finishDrag);
++
++  function finishDrag() {
++    draggedIndex = -1;
++    gDragInProgress = false;
++    gIdentityListBox.removeAttribute("dragactive");
++    hideDropIndicator();
++  }
++
++  /**
++   * @returns {number} the row index under the pointer, -1 if none.
++   */
++  function dropIndexFromEvent(event) {
++    const element = gIdentityListBox.ownerDocument.elementFromPoint(
++      event.clientX,
++      event.clientY
++    );
++    const item = element && element.closest("richlistitem");
++    if (!item || item.parentElement != gIdentityListBox) {
++      return -1;
++    }
++    return gIdentityListBox.getIndexOfItem(item);
++  }
++
++  /**
++   * @returns {number} 0 when dropping above the given row, 1 when below it.
++   */
++  function dropBelow(event, index) {
++    const item = gIdentityListBox.getItemAt(index);
++    const rect = item.getBoundingClientRect();
++    return event.clientY < rect.top + rect.height / 2 ? 0 : 1;
++  }
++
++  function showDropIndicator(index, aboveOrBelow) {
++    hideDropIndicator();
++    const item = gIdentityListBox.getItemAt(index);
++    item.classList.add(aboveOrBelow == 0 ? "drop-before" : "drop-after");
++  }
++
++  function hideDropIndicator() {
++    for (const item of gIdentityListBox.querySelectorAll(
++      ".drop-before, .drop-after"
++    )) {
++      item.classList.remove("drop-before", "drop-after");
++    }
++  }
++}
++
+ function onDelete() {
+   if (gIdentityListBox.itemCount <= 1) {
+     // don't support deleting the last identity
+diff --git a/comm/mailnews/base/prefs/content/am-identities-list.xhtml b/comm/mailnews/base/prefs/content/am-identities-list.xhtml
+index e50ffb4a..d306c34b 100644
+--- a/comm/mailnews/base/prefs/content/am-identities-list.xhtml
++++ b/comm/mailnews/base/prefs/content/am-identities-list.xhtml
+@@ -46,11 +46,29 @@
+         <command id="cmd_edit" oncommand="onEdit(event)" disabled="" />
+         <command id="cmd_default" oncommand="onSetDefault(event)" disabled="" />
+         <command id="cmd_delete" oncommand="onDelete(event)" disabled="" />
++        <command id="cmd_moveTop" oncommand="onMoveTo(&quot;top&quot;)" disabled="" />
++        <command
++          id="cmd_moveUp"
++          oncommand="onMoveTo(&quot;up&quot;)"
++          disabled=""
++        />
++        <command
++          id="cmd_moveDown"
++          oncommand="onMoveTo(&quot;down&quot;)"
++          disabled=""
++        />
++        <command
++          id="cmd_moveBottom"
++          oncommand="onMoveTo(&quot;bottom&quot;)"
++          disabled=""
++        />
+       </commandset>
+ 
+       <keyset>
+         <key keycode="VK_INSERT" command="cmd_add" />
+         <key keycode="VK_DELETE" command="cmd_delete" />
++        <key keycode="VK_UP" modifiers="alt" command="cmd_moveUp" />
++        <key keycode="VK_DOWN" modifiers="alt" command="cmd_moveDown" />
+       </keyset>
+ 
+       <label control="identitiesList">&identitiesListManageDesc.label;</label>
+@@ -95,6 +113,35 @@
+             label="&identitiesListDelete.label;"
+             accesskey="&identitiesListDelete.accesskey;"
+           />
++          <separator class="thin" />
++          <button
++            id="moveTopButton"
++            disabled=""
++            command="cmd_moveTop"
++            label="&identitiesListMoveTop.label;"
++            accesskey="&identitiesListMoveTop.accesskey;"
++          />
++          <button
++            id="moveUpButton"
++            disabled=""
++            command="cmd_moveUp"
++            label="&identitiesListMoveUp.label;"
++            accesskey="&identitiesListMoveUp.accesskey;"
++          />
++          <button
++            id="moveDownButton"
++            disabled=""
++            command="cmd_moveDown"
++            label="&identitiesListMoveDown.label;"
++            accesskey="&identitiesListMoveDown.accesskey;"
++          />
++          <button
++            id="moveBottomButton"
++            disabled=""
++            command="cmd_moveBottom"
++            label="&identitiesListMoveBottom.label;"
++            accesskey="&identitiesListMoveBottom.accesskey;"
++          />
+         </html:div>
+       </html:div>
+     </dialog>
+diff --git a/comm/mailnews/base/public/nsIMsgAccount.idl b/comm/mailnews/base/public/nsIMsgAccount.idl
+index aa592228..ae72de6b 100644
+--- a/comm/mailnews/base/public/nsIMsgAccount.idl
++++ b/comm/mailnews/base/public/nsIMsgAccount.idl
+@@ -14,7 +14,7 @@
+  * such as in mail.account.<account>.identities.
+  */
+ 
+-[scriptable, uuid(84181351-4ec8-4ca8-8439-5c68cc591177)]
++[scriptable, uuid(5e9c6a1e-9b1c-4b02-9c46-9e6b62f0a4a1)]
+ interface nsIMsgAccount : nsISupports {
+ 
+   /// Internal key identifying itself
+@@ -35,6 +35,22 @@ interface nsIMsgAccount : nsISupports {
+   /// Remove an identity from this account
+   void removeIdentity(in nsIMsgIdentity identity);
+ 
++  /**
++   * Reorder the identities of this account.
++   *
++   * The ordered list of identity keys replaces the order stored in the
++   * mail.account.<key>.identities preference. It must contain exactly the
++   * keys of all valid identities of this account, each exactly once.
++   * The first identity of the new order becomes the default identity
++   * (same convention as the defaultIdentity attribute).
++   *
++   * Observers are notified with the "account-identities-reordered" topic,
++   * this account as subject and the account key as data.
++   *
++   * @param orderedKeys  comma-separated identity keys in the wanted order.
++   */
++  void reorderIdentities(in AString orderedKeys);
++
+   /// Clear all user preferences associated with an account.
+   void clearAllValues();
+ 
+diff --git a/comm/mailnews/base/src/nsMsgAccount.cpp b/comm/mailnews/base/src/nsMsgAccount.cpp
+index cc8f6ec2..820b575d 100644
+--- a/comm/mailnews/base/src/nsMsgAccount.cpp
++++ b/comm/mailnews/base/src/nsMsgAccount.cpp
+@@ -313,6 +313,72 @@ nsMsgAccount::AddIdentity(nsIMsgIdentity* identity) {
+   return NS_OK;
+ }
+ 
++/* void reorderIdentities (in AString orderedKeys); */
++NS_IMETHODIMP
++nsMsgAccount::ReorderIdentities(const nsAString& aOrderedKeys) {
++  NS_ENSURE_TRUE(m_identitiesValid, NS_ERROR_FAILURE);
++
++  // Parse the wanted order: comma-separated identity keys.
++  nsTArray<nsCString> wantedKeys;
++  nsAutoCString keysList(NS_ConvertUTF16toUTF8(aOrderedKeys));
++  char* writing = keysList.BeginWriting();
++  if (writing) {
++    for (char* token = NS_strtok(",", &writing); token;
++         token = NS_strtok(",", &writing)) {
++      nsAutoCString key(token);
++      key.StripWhitespace();
++      if (!key.IsEmpty()) {
++        wantedKeys.AppendElement(key);
++      }
++    }
++  }
++
++  // The new order must cover exactly the same set of identities as the
++  // current one, each key exactly once. Never reorder valid identities
++  // behind an invalid one: work on a candidate array first.
++  nsTArray<nsCOMPtr<nsIMsgIdentity>> candidates;
++  for (const nsCString& key : wantedKeys) {
++    bool added = false;
++    for (const nsCOMPtr<nsIMsgIdentity>& identity : m_identities) {
++      nsCString idKey;
++      identity->GetKey(idKey);
++      if (idKey.Equals(key) && !candidates.Contains(identity)) {
++        candidates.AppendElement(identity);
++        added = true;
++        break;
++      }
++    }
++    // Unknown or duplicated key: reject silently by failing.
++    if (!added) {
++      return NS_ERROR_INVALID_ARG;
++    }
++  }
++  if (candidates.Length() != m_identities.Length()) {
++    return NS_ERROR_INVALID_ARG;
++  }
++
++  bool defaultChanged = candidates[0] != m_identities[0];
++  m_identities = std::move(candidates);
++
++  nsresult rv = saveIdentitiesPref();
++  NS_ENSURE_SUCCESS(rv, rv);
++
++  nsCOMPtr<nsIObserverService> obs = mozilla::services::GetObserverService();
++  if (obs) {
++    if (defaultChanged) {
++      // The first identity is the default one: keep consumers informed,
++      // exactly like SetDefaultIdentity does.
++      obs->NotifyObservers(m_identities[0],
++                           "account-default-identity-changed",
++                           NS_ConvertUTF8toUTF16(m_accountKey).get());
++    }
++    obs->NotifyObservers(this, "account-identities-reordered",
++                         NS_ConvertUTF8toUTF16(m_accountKey).get());
++  }
++
++  return NS_OK;
++}
++
+ /* void removeIdentity (in nsIMsgIdentity identity); */
+ NS_IMETHODIMP
+ nsMsgAccount::RemoveIdentity(nsIMsgIdentity* aIdentity) {
+diff --git a/comm/mailnews/base/test/unit/test_identity.js b/comm/mailnews/base/test/unit/test_identity.js
+index 96e04cae..fb673b90 100644
+--- a/comm/mailnews/base/test/unit/test_identity.js
++++ b/comm/mailnews/base/test/unit/test_identity.js
+@@ -452,3 +452,110 @@ add_task(function testOldFolderFlagIsReset() {
+ 
+   MailServices.accounts.removeAccount(localAccount, false);
+ });
++
++/**
++ * Tests reorderIdentities(): the new order is applied in memory, saved to
++ * the mail.account.<key>.identities preference, the first identity becomes
++ * the default, invalid arguments are rejected, and observers are notified.
++ */
++add_task(async function test_reorder_identities() {
++  const server = MailServices.accounts.createIncomingServer(
++    "reorder",
++    "reorder.example.invalid",
++    "pop3"
++  );
++  const account = MailServices.accounts.createAccount();
++  account.incomingServer = server;
++  const identities = [];
++  for (const email of ["a@example.invalid", "b@example.invalid", "c@example.invalid"]) {
++    const identity = MailServices.accounts.createIdentity();
++    identity.email = email;
++    account.addIdentity(identity);
++    identities.push(identity);
++  }
++  const [idA, idB, idC] = identities;
++  const keys = identities.map(i => i.key);
++
++  Assert.deepEqual(
++    account.identities.map(i => i.key),
++    keys,
++    "identities start in creation order"
++  );
++
++  let reordered = 0;
++  let defaultChanged = 0;
++  const observer = (subject, topic) => {
++    if (topic == "account-identities-reordered") {
++      reordered++;
++    } else if (topic == "account-default-identity-changed") {
++      defaultChanged++;
++    }
++  };
++  Services.obs.addObserver(observer, "account-identities-reordered");
++  Services.obs.addObserver(observer, "account-default-identity-changed");
++
++  // Unknown key must be rejected without changing anything.
++  Assert.throws(
++    () => account.reorderIdentities(`${keys[0]},bogus`),
++    /NS_ERROR_INVALID_ARG/,
++    "unknown key must be rejected"
++  );
++  // Duplicate key must be rejected.
++  Assert.throws(
++    () => account.reorderIdentities(`${keys[0]},${keys[0]},${keys[1]}`),
++    /NS_ERROR_INVALID_ARG/,
++    "duplicate key must be rejected"
++  );
++  // Missing key must be rejected.
++  Assert.throws(
++    () => account.reorderIdentities(`${keys[0]},${keys[1]}`),
++    /NS_ERROR_INVALID_ARG/,
++    "missing key must be rejected"
++  );
++  Assert.equal(reordered, 0, "no notification on rejected reorders");
++  Assert.equal(defaultChanged, 0, "default must not change on rejection");
++
++  // Reorder that keeps the first identity: default unchanged.
++  account.reorderIdentities(`${keys[0]},${keys[2]},${keys[1]}`);
++  Assert.deepEqual(
++    account.identities.map(i => i.key),
++    [keys[0], keys[2], keys[1]],
++    "in-memory order updated"
++  );
++  Assert.equal(
++    account.defaultIdentity.key,
++    keys[0],
++    "default unchanged when first identity kept"
++  );
++  Assert.equal(reordered, 1, "reorder notified once");
++  Assert.equal(defaultChanged, 0, "no default-change notification");
++
++  // Reorder that moves another identity first: it becomes the default.
++  account.reorderIdentities(`${keys[1]},${keys[2]},${keys[0]}`);
++  Assert.equal(
++    account.defaultIdentity.key,
++    keys[1],
++    "first identity of the new order is the default"
++  );
++  Assert.equal(reordered, 2, "second reorder notified");
++  Assert.equal(defaultChanged, 1, "default change notified once");
++
++  // The preference carries the new order.
++  Assert.equal(
++    Services.prefs.getStringPref(`mail.account.${account.key}.identities`),
++    `${keys[1]},${keys[2]},${keys[0]}`,
++    "preference saved with the wanted order"
++  );
++
++  // Whitespace between keys is tolerated.
++  account.reorderIdentities(`${keys[0]}, ${keys[1]}, ${keys[2]}`);
++  Assert.deepEqual(
++    account.identities.map(i => i.key),
++    keys,
++    "whitespace tolerated in key list"
++  );
++
++  Services.obs.removeObserver(observer, "account-identities-reordered");
++  Services.obs.removeObserver(observer, "account-default-identity-changed");
++  MailServices.accounts.removeAccount(account, false);
++});
+-- 
+2.55.0
+
